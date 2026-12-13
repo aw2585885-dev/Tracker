@@ -1,0 +1,483 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write project files
+        run: |
+          mkdir -p proj/$(dirname 'app/build.gradle.kts')
+          cat > 'proj/app/build.gradle.kts' <<'EOF_FT'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.floattracker"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.floattracker"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          EOF_FT
+          mkdir -p proj/$(dirname 'app/src/main/AndroidManifest.xml')
+          cat > 'proj/app/src/main/AndroidManifest.xml' <<'EOF_FT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="Floating Tracker"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating_tracker_overlay" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_FT
+          mkdir -p proj/$(dirname 'app/src/main/java/com/example/floattracker/MainActivity.kt')
+          cat > 'proj/app/src/main/java/com/example/floattracker/MainActivity.kt' <<'EOF_FT'
+          package com.example.floattracker
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Typeface
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var store: Store
+              private lateinit var status: TextView
+              private lateinit var stats: TextView
+              private lateinit var etMult: EditText
+              private lateinit var etBonus: EditText
+              private lateinit var etStep: EditText
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  store = Store(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(24), dp(16), dp(24))
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "Floating Tracker"
+                      textSize = 24f
+                      typeface = Typeface.DEFAULT_BOLD
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "Logs every round (what came, what you picked, how much you bet) in a small " +
+                          "window that stays on top of other apps.\n\n" +
+                          "It only records and counts. It cannot predict the next result: every round is " +
+                          "independent. Bet only what you can afford to lose."
+                      setPadding(0, dp(8), 0, dp(12))
+                  })
+
+                  status = TextView(this).apply { textSize = 14f }
+                  root.addView(status)
+
+                  root.addView(button("Start floating tracker") { start() })
+                  root.addView(button("Stop floating tracker") {
+                      startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_STOP))
+                  })
+
+                  root.addView(label("Multipliers (comma separated)"))
+                  etMult = EditText(this).apply { setText(store.multipliers.joinToString(",")) }
+                  root.addView(etMult)
+
+                  root.addView(label("Bonus names (comma separated)"))
+                  etBonus = EditText(this).apply { setText(store.bonuses.joinToString(",")) }
+                  root.addView(etBonus)
+
+                  root.addView(label("Bet +/- step"))
+                  etStep = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_NUMBER
+                      setText(store.step.toString())
+                  }
+                  root.addView(etStep)
+
+                  root.addView(button("Save settings") { saveSettings() })
+
+                  root.addView(label("Totals"))
+                  stats = TextView(this).apply {
+                      typeface = Typeface.MONOSPACE
+                      textSize = 12f
+                  }
+                  root.addView(stats)
+
+                  root.addView(button("Share log as CSV") { shareCsv() })
+                  root.addView(button("Clear all rounds") { confirmClear() })
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun label(t: String) = TextView(this).apply {
+                  text = t
+                  setPadding(0, dp(14), 0, 0)
+                  typeface = Typeface.DEFAULT_BOLD
+              }
+
+              private fun button(t: String, onClick: () -> Unit) = Button(this).apply {
+                  text = t
+                  setOnClickListener { onClick() }
+              }
+
+              private fun refresh() {
+                  val ok = Settings.canDrawOverlays(this)
+                  status.text = if (ok) "Overlay permission: granted" else "Overlay permission: NOT granted yet"
+                  stats.text = store.summary() + "\n(*Net counts multiplier bets only)\n\n" +
+                      store.statLines().joinToString("\n")
+              }
+
+              private fun start() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Allow \"Display over other apps\", then come back and tap Start", Toast.LENGTH_LONG).show()
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                      )
+                      return
+                  }
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+                  startForegroundService(Intent(this, OverlayService::class.java))
+              }
+
+              private fun saveSettings() {
+                  fun parse(s: String) = s.split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                  val m = parse(etMult.text.toString())
+                  val b = parse(etBonus.text.toString())
+                  if (m.isEmpty() && b.isEmpty()) {
+                      Toast.makeText(this, "Enter at least one multiplier or bonus", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  store.multipliers = m
+                  store.bonuses = b
+                  store.step = etStep.text.toString().toIntOrNull() ?: 50
+                  Toast.makeText(this, "Saved. Collapse and reopen the floating panel to apply.", Toast.LENGTH_LONG).show()
+                  refresh()
+              }
+
+              private fun shareCsv() {
+                  val i = Intent(Intent.ACTION_SEND).apply {
+                      type = "text/plain"
+                      putExtra(Intent.EXTRA_TEXT, store.csv())
+                  }
+                  startActivity(Intent.createChooser(i, "Share log"))
+              }
+
+              private fun confirmClear() {
+                  AlertDialog.Builder(this)
+                      .setTitle("Clear all rounds?")
+                      .setMessage("This deletes the whole log and cannot be undone.")
+                      .setPositiveButton("Clear") { _, _ ->
+                          store.clear()
+                          refresh()
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+          }
+          EOF_FT
+          mkdir -p proj/$(dirname 'app/src/main/java/com/example/floattracker/OverlayService.kt')
+          cat > 'proj/app/src/main/java/com/example/floattracker/OverlayService.kt' <<'EOF_FT'
+          package com.example.floattracker
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.IBinder
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.GridLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.core.app.ServiceCompat
+          import kotlin.math.abs
+
+          /** Draws a small always-on-top panel over other apps (e.g. a meeting app). */
+          class OverlayService : Service() {
+
+              companion object {
+                  const val ACTION_STOP = "com.example.floattracker.STOP"
+                  const val CHANNEL = "tracker_overlay"
+                  @Volatile
+                  var running = false
+              }
+
+              private lateinit var wm: WindowManager
+              private lateinit var store: Store
+              private lateinit var params: WindowManager.LayoutParams
+
+              private var current: View? = null
+              private var showStats = false
+              private var pick: String? = null
+              private var lastResult = ""
+
+              private var amountText: TextView? = null
+              private var resultText: TextView? = null
+              private var historyText: TextView? = null
+              private var statsView: TextView? = null
+              private var bubbleText: TextView? = null
+              private val pickChips = mutableMapOf<String, TextView>()
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  store = Store(this)
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  params = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = store.posX
+                      y = store.posY
+                  }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  startAsForeground()
+                  if (current == null) show(true)
+                  running = true
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  current?.let {
+                      try {
+                          wm.removeView(it)
+                      } catch (e: Exception) {
+                      }
+                  }
+                  current = null
+                  super.onDestroy()
+              }
+
+              @Suppress("DEPRECATION")
+              private fun startAsForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "Floating tracker", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val stop = PendingIntent.getService(
+                      this, 0,
+                      Intent(this, OverlayService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val open = PendingIntent.getActivity(
+                      this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val n = Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_menu_edit)
+                      .setContentTitle("Floating tracker is on")
+                      .setContentText("Tap to open, or stop it from here")
+                      .setContentIntent(open)
+                      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stop)
+                      .setOngoing(true)
+                      .build()
+                  ServiceCompat.startForeground(this, 1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+              }
+
+              // ---------- small view helpers ----------
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun bg(color: Int, radius: Int) = GradientDrawable().apply {
+                  setColor(color)
+                  cornerRadius = dp(radius).toFloat()
+              }
+
+              private fun tv(text: String, size: Float, bold: Boolean = false, color: Int = Color.WHITE) =
+                  TextView(this).apply {
+                      this.text = text
+                      textSize = size
+                      setTextColor(color)
+                      if (bold) typeface = Typeface.DEFAULT_BOLD
+                  }
+
+              private fun chip(text: String, color: Int, onTap: () -> Unit) = TextView(this).apply {
+                  this.text = text
+                  textSize = 11f
+                  setTextColor(Color.WHITE)
+                  gravity = Gravity.CENTER
+                  maxLines = 2
+                  setPadding(dp(4), dp(9), dp(4), dp(9))
+                  background = bg(color, 8)
+                  setOnClickListener { onTap() }
+              }
+
+              private fun cell() = GridLayout.LayoutParams(
+                  GridLayout.spec(GridLayout.UNDEFINED, 1f),
+                  GridLayout.spec(GridLayout.UNDEFINED, 1f)
+              ).apply {
+                  width = 0
+                  setMargins(dp(2), dp(2), dp(2), dp(2))
+              }
+
+              private fun grid(
+                  items: List<String>,
+                  color: Int,
+                  sink: MutableMap<String, TextView>?,
+                  onTap: (String) -> Unit
+              ): GridLayout {
+                  val g = GridLayout(this).apply { columnCount = 4 }
+                  items.forEach { l ->
+                      val c = chip(l, color) { onTap(l) }
+                      sink?.put(l, c)
+                      g.addView(c, cell())
+                  }
+                  return g
+              }
+
+              private fun makeDraggable(handle: View, onClick: (() -> Unit)?) {
+                  var startX = 0
+                  var startY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+                  var moved = false
+                  handle.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = params.x
+                              startY = params.y
+                              touchX = e.rawX
+                              touchY = e.rawY
+                              moved = false
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = (e.rawX - touchX).toInt()
+                              val dy = (e.rawY - touchY).toInt()
+                              if (abs(dx) > dp(4) || abs(dy) > dp(4)) moved = true
+                              params.x = startX + dx
+                              params.y = startY + dy
+                              current?.let { wm.updateViewLayout(it, params) }
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) onClick?.invoke()
+                              store.posX = params.x
+                              store.posY = params.y
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+              }
+
+              // ---------- panel / bubble ----------
+
+              private fun show(expand: Boolean) {
+                  current?.let {
+                      try {
+                          wm.removeView(it)
+                      } catch (e: Exception) {
+                      }
+                  }
+                  amountText = null
+                  resultText = null
+                  historyText = null
+                  statsView = null
+                  bubbleText = null
+                  pickChips.clear()
+
+                  val v =
